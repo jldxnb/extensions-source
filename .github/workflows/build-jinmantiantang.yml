@@ -18,16 +18,16 @@
 #   4. 不提供 workflow_call：sync-upstream 只推 personal，构建由那次 push 触发。
 #      否则同一次同步会出现两条构建（push + workflow_call）抢同一个 concurrency 组、
 #      互相取消，还会把父 sync run 显示成 cancelled。
-#   5. 版本号完全跟随上游 Jinmantiantang 模块：
+#   5. 版本号 = 上游 Jinmantiantang 的 versionCode + 本地补丁号（0 或 1）：
 #      a) verify-login.py —— 校验上游的账号登录链路仍在（凭据设置项 + login 接口 + 401 重登）；
 #         个人那张 cookie 登录网已随上游 #20502 下线（见文件头注释与 .local/docs）；
-#      b) verify-upstream-version.py module —— 构建前要求 personal 模块的 versionCode /
-#         libVersion 与 origin/main（官方镜像）完全一致，不允许个人提交改版本号；
-#      c) verify-upstream-version.py artifact —— 构建后要求产物版本与同一上游值一致。
-#   6. 不再执行“已发布值 + 1”。上游版本未变时：
-#      - 内容变化：发布同一版本，供手动安装；
-#      - 内容未变：跳过发布。
-#   7. 上游版本升级时自然产生更大的 versionCode，Mihon 可识别为自动更新。
+#      b) verify-upstream-version.py module —— 构建前要求 libVersion 与 origin/main（官方镜像）一致；
+#         personal 模块与上游逐字一致时 versionCode 必须等于上游，带本地补丁时必须恰好等于上游 + 1；
+#      c) verify-upstream-version.py artifact —— 构建后要求产物版本与该值一致。
+#   6. 不再执行“已发布值 + 1”。内容变化但版本号未变时仍发布（客户端需手动安装）；
+#      内容与版本都未变时跳过发布。
+#   7. 上游升版本后本地补丁要跟着 +1（关卡②会直接失败并提示改哪一处），保证发给客户端的
+#      版本号严格递增，Mihon 才会识别为自动更新。
 #   8. 一次性版本回退只允许手动 workflow_dispatch 勾选 allow_version_reset。
 #   9. 发布前要求签名 secret 存在：debug 签名与已安装 release 签名不一致时，Mihon 会拒绝更新。
 #  10. 内容判据 fail-open；版本一致性和签名检查 fail-closed。
@@ -99,11 +99,11 @@ jobs:
       - name: Verify account login intact
         run: python3 .github/scripts/verify-login.py
 
-      # 关卡②：模块版本必须与官方 main 完全一致；personal 只允许有功能补丁。
+      # 关卡②：libVersion 跟随官方 main；versionCode = 上游 + 本地补丁号（无补丁 0、有补丁 1）。
       - name: Fetch official main version source
         run: git fetch origin main --no-tags --depth=1
 
-      - name: Verify module version matches upstream
+      - name: Verify module version against upstream
         id: upstream_version
         run: python3 .github/scripts/verify-upstream-version.py module --ref origin/main
 
@@ -225,8 +225,8 @@ jobs:
         id: content
         run: python3 .github/scripts/check-content-changed.py --artifact artifacts
 
-      # 关卡③：产物版本必须等于 origin/main 中 Jinmantiantang 的模块版本。
-      - name: Verify artifact version matches upstream
+      # 关卡③：产物版本必须等于构建前关卡②给出的、带本地补丁号的版本。
+      - name: Verify artifact version
         id: version
         env:
           EXPECTED_VERSION_CODE: ${{ needs.build.outputs.expected_version_code }}
