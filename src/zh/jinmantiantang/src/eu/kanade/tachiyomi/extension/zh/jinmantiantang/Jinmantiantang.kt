@@ -286,7 +286,22 @@ abstract class Jinmantiantang :
 
     private suspend inline fun <reified T> apiGet(url: HttpUrl, token: String? = null): T {
         val timestamp = timestamp()
-        return client.get(url, apiHeaders(timestamp, token), Fetch.XHR).decode(timestamp)
+        return try {
+            client.get(url, apiHeaders(timestamp, token), Fetch.XHR).decode(timestamp)
+        } catch (e: HttpException) {
+            // A node can answer 5xx while another one still serves the same request.
+            if (e.code < 500) throw e
+            val alternative = fetchServers().filterNot { it == url.host || it == apiHost }.randomOrNull() ?: throw e
+            apiHost = alternative
+            val retryTimestamp = timestamp()
+            try {
+                client.get(url.newBuilder().host(alternative).build(), apiHeaders(retryTimestamp, token), Fetch.XHR)
+                    .decode(retryTimestamp)
+            } catch (retryError: HttpException) {
+                if (retryError.code >= 500) apiHost = null
+                throw retryError
+            }
+        }
     }
 
     private suspend inline fun <reified T> apiPost(url: HttpUrl, body: RequestBody, token: String? = null, ensureSuccess: Boolean = true): T {
@@ -445,9 +460,9 @@ abstract class Jinmantiantang :
         private const val SERVER_LIST_URL = "https://rup4a04-c02.tos-cn-hongkong.bytepluses.com/newsvr-2025.txt"
         private const val SERVER_LIST_SECRET = "diosfjckwpqpdfjkvnqQjsik"
 
-        // The server list on 2026-10-28
+        // The server list on 2026-12-05
         private val FALLBACK_SERVERS = listOf(
-            "www.cdnhjk.net",
+            "www.cdnutc.club",
             "www.cdnutc.cc",
             "www.cdngwc.net",
             "www.cdngwc.club",
