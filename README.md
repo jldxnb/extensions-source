@@ -11,6 +11,8 @@
 > `https://raw.githubusercontent.com/jldxnb/extensions-source/repo/index.min.json`
 >
 > 分支规则：`main` 只镜像官方，`personal` 承载全部个人修改，`repo` 只保存发布产物。
+> 自 1.6.67 起，`personal` 带一个上游尚未合并的补丁（App API 节点返回 5xx 时自动换节点重试），
+> 因此 versionCode = 上游 versionCode + 1；上游升版本后需把补丁号同步 +1。
 
 ### Build status
 
