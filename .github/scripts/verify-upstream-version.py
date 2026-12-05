@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""校验构建版本与上游 Jinmantiantang 模块完全一致。
+"""校验构建版本与上游 Jinmantiantang 模块的版本关系。
 
 版本规则
 --------
-上游模块是唯一版本源：
+上游模块是版本基准：
 
     src/zh/jinmantiantang/build.gradle.kts
         versionCode = N
         libVersion = "X.Y"
 
-本 fork 构建出的版本必须完全一致：
+fork 自 1.6.67 起重带一个上游尚未合并的补丁（App API 节点 5xx 时换节点重试），
+因此 personal 的版本号按「上游 + 本地补丁号」取值：
+
+    personal 模块与上游完全一致  -> personal versionCode = 上游 versionCode
+    personal 模块带有本地补丁    -> personal versionCode = 上游 versionCode + 1
 
     versionName = X.Y.N
     effective versionCode = digits(X.Y) * 1000 + N
 
-本脚本不做“线上版本 + 1”，也不会改写 build.gradle.kts。任何不一致都应停止构建或发布。
+上游升版本后，本地补丁必须跟着 +1（构建前关卡会在偏移不对时直接失败，提示改哪一处）。
+本脚本不改写 build.gradle.kts。
 
 用法
 ----
-    # 构建前：校验 personal 的模块版本与 origin/main 一致
+    # 构建前：校验 personal 的模块版本满足上述关系
     python3 .github/scripts/verify-upstream-version.py module --ref origin/main
 
     # 构建后：校验产物版本，并给出发布策略
@@ -81,6 +86,19 @@ def read_git_file(ref: str, path: str) -> str:
     except subprocess.CalledProcessError as error:
         detail = error.stderr.strip() if error.stderr else "git show failed"
         raise RuntimeError(f"无法读取 {ref}:{path}：{detail}") from error
+
+
+def module_differs_from(ref: str, module_file: str) -> bool:
+    """personal 的模块目录是否带有本地补丁（与 {ref} 逐字不同）。"""
+    module_dir = str(Path(module_file).parent)
+    result = subprocess.run(
+        ["git", "diff", "--quiet", ref, "--", module_dir],
+        capture_output=True,
+    )
+    if result.returncode not in (0, 1):
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"无法比较 {ref} 与工作区的 {module_dir}：{detail}")
+    return result.returncode == 1
 
 
 def parse_module_version(text: str, label: str) -> tuple[int, str]:
@@ -173,21 +191,35 @@ def module_mode(args: argparse.Namespace) -> int:
 
     upstream_code, upstream_lib = parse_module_version(upstream_text, f"{args.ref}:{args.module_file}")
     local_code, local_lib = parse_module_version(local_text, str(local_path))
+    local_patch = module_differs_from(args.ref, args.module_file)
+    expected_offset = 1 if local_patch else 0
+    expected_local_code = upstream_code + expected_offset
 
-    expected_code = effective_version_code(upstream_lib, upstream_code)
-    expected_name = version_name(upstream_lib, upstream_code)
-    local_effective = effective_version_code(local_lib, local_code)
+    expected_code = effective_version_code(local_lib, local_code)
+    expected_name = version_name(local_lib, local_code)
 
     print(f"上游 {args.ref}: versionCode={upstream_code}, libVersion={upstream_lib}")
-    print(f"personal 模块    : versionCode={local_code}, libVersion={local_lib}")
+    print(f"personal 模块    : versionCode={local_code}, libVersion={local_lib}（本地补丁：{'有' if local_patch else '无'}）")
     print(f"要求产物         : versionName={expected_name}, versionCode={expected_code}")
 
-    if (local_code, local_lib) != (upstream_code, upstream_lib):
+    if local_lib != upstream_lib:
         print(
-            "::error title=模块版本与上游不一致::"
-            f"personal={local_lib}.{local_code}（{local_effective}），"
-            f"upstream={upstream_lib}.{upstream_code}（{expected_code}）。"
-            "请先把 personal rebase 到最新 main，且不要在个人提交中修改版本号。"
+            "::error title=libVersion 与上游不一致::"
+            f"personal={local_lib}，upstream={upstream_lib}。"
+            "libVersion 必须跟随上游，不能在个人提交里改。"
+        )
+        return 1
+
+    if local_code != expected_local_code:
+        reason = (
+            f"personal 模块带有本地补丁，versionCode 应为 上游 {upstream_code} + 1 = {expected_local_code}"
+            if local_patch
+            else f"personal 模块与上游无差异，versionCode 应等于上游 {upstream_code}"
+        )
+        print(
+            "::error title=模块版本与上游关系不符::"
+            f"personal versionCode={local_code}，{reason}。"
+            "上游刚升版本（或刚合入等价修复）时，请把 personal 的 versionCode 改成 上游 + 1 后重试。"
         )
         return 1
 
@@ -195,7 +227,7 @@ def module_mode(args: argparse.Namespace) -> int:
         {
             "expected_version_code": expected_code,
             "expected_version_name": expected_name,
-            "expected_lib_version": upstream_lib,
+            "expected_lib_version": local_lib,
         }
     )
     write_summary(
@@ -203,10 +235,12 @@ def module_mode(args: argparse.Namespace) -> int:
             "### 版本一致性",
             "",
             f"- 来源：`{args.ref}:{args.module_file}`",
+            f"- 上游版本：`{version_name(upstream_lib, upstream_code)}` / `{effective_version_code(upstream_lib, upstream_code)}`",
+            f"- 本地补丁偏移：`+{expected_offset}`",
             f"- 期望版本：`{expected_name}` / `{expected_code}`",
         ]
     )
-    print("✅ personal 模块版本与上游一致")
+    print(f"✅ personal 模块版本符合上游关系（本地补丁偏移 +{expected_offset}）")
     return 0
 
 
