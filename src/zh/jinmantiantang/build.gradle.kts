@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Jinman Tiantang"
-    versionCode = 67
+    versionCode = 66
     contentWarning = ContentWarning.NSFW
 
     source {
