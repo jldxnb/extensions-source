@@ -4,8 +4,13 @@
 #   main     = keiyoushi/extensions-source/main 的镜像，不含个人功能
 #   personal = main + 本项目自己的修改，是默认构建与发布分支
 #
-# 版本策略：rebase 成功后 personal 自动继承 upstream 的 Jinmantiantang
-# `versionCode` 与 `libVersion`；build workflow 只校验二者一致，不再自动加版本。
+# 版本策略：personal 只跟随上游的 `versionCode`（不手工加版本）。上游升版本/改 DSL 后，
+# build workflow 会在 CI 工作区里自动算出发布版本号（= max(提交值, 上游 + 本地补丁偏移,
+# 线上已发布 + 1)），因此这里只负责把个人提交 rebase 到最新 main，不需要人工改版本号。
+#
+# 推送顺序：rebase 成功后**先推 main、再推 personal**。这样 origin/main 永远不会领先于
+# personal——rebase 失败时 main 保持原样，避免出现「main 已前进、personal 还停在旧基线，
+# 此时手动构建会把旧代码打上未来版本号」的竞态。
 #
 # 本 workflow 不自动“猜”冲突结果：rebase 一旦冲突立即中止并报告，
 # 避免把半应用的个人修改静默构建成错误 APK。
@@ -72,17 +77,25 @@ jobs:
             echo "::error title=main 不是官方纯镜像::origin/main 与 upstream/main 不是 fast-forward 关系。请先完成一次性分支迁移，再启用定时同步。"
             exit 1
           fi
-          git push origin main
 
           git switch personal
           BEFORE=$(git rev-parse HEAD)
           if ! git rebase main; then
-            git diff --name-only --diff-filter=U | tee "$GITHUB_STEP_SUMMARY" || true
+            CONFLICTS=$(git diff --name-only --diff-filter=U | paste -sd ',' - || true)
+            {
+              echo "## ❌ personal rebase 冲突"
+              echo ""
+              echo '冲突文件：'
+              git diff --name-only --diff-filter=U || true
+            } >> "$GITHUB_STEP_SUMMARY"
             git rebase --abort || true
-            echo "::error title=personal rebase 冲突::官方改动与个人修改发生真实冲突。已中止 rebase；personal 与 repo 分支保持原样，请人工处理。"
+            echo "::error title=personal rebase 冲突::官方改动与个人修改发生真实冲突（冲突文件: ${CONFLICTS:-未知}）。已中止 rebase；main 未推送、personal 与 repo 保持原样，请人工处理。"
             exit 1
           fi
           AFTER=$(git rev-parse HEAD)
+
+          # rebase 成功后才推 main：保证 origin/main 永远是 personal 的祖先（见文件头）。
+          git push origin main
 
           if [ "$BEFORE" = "$AFTER" ]; then
             echo "personal 已基于当前 main，无需重建（不触发构建）"

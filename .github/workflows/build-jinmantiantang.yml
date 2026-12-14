@@ -4,35 +4,33 @@
 #   - push 到 src/zh/jinmantiantang/** 等路径 → 构建 → 发布
 #   - Actions 手动 workflow_dispatch        → 构建 → 发布（手动重发走这里）
 #   - sync-upstream.yml 每日 rebase 后推送 personal，同样走这条 push 链路
-# 因此"改了代码 push 完却收不到更新"不会再发生。
 #
 # 与上游 build_push.yml 的区别（详细设计记录在本地 .local/docs/，不入 Git）：
 #   1. 上游的 upload-artifact / publish 都带 `github.repository == 'keiyoushi/extensions-source'`
 #      守卫，在 fork 上会被跳过，下载不到产物。此处不加守卫。
 #   2. 若已配置签名 secret（SIGNING_KEY 等），用其签名并产出稳定的 release 包；
 #      未配置则回落 debug 签名（每次构建的签名都可能不同，不适合自动更新）。
-#      上游的「Prepare signing key」在无 secret 时会产生空 keystore 导致构建失败，故此处
-#      用 HAS_SIGNING_KEY 条件守卫，而不是无条件创建文件。
-#   3. 不走全量矩阵。上游首次运行会因缺少历史成功记录而回退到空树 SHA，导致 1384 个模块
-#      全部重建；此处只建单模块。
-#   4. 不提供 workflow_call：sync-upstream 只推 personal，构建由那次 push 触发。
-#      否则同一次同步会出现两条构建（push + workflow_call）抢同一个 concurrency 组、
-#      互相取消，还会把父 sync run 显示成 cancelled。
-#   5. 版本号 = 上游 Jinmantiantang 的 versionCode + 本地补丁号（0 或 1）：
-#      a) verify-login.py —— 校验上游的账号登录链路仍在（凭据设置项 + login 接口 + 401 重登）；
-#         个人那张 cookie 登录网已随上游 #20502 下线（见文件头注释与 .local/docs）；
-#      b) verify-upstream-version.py module —— 构建前要求 libVersion 与 origin/main（官方镜像）一致；
-#         personal 模块与上游逐字一致时 versionCode 必须等于上游，带本地补丁时必须恰好等于上游 + 1；
-#      c) verify-upstream-version.py artifact —— 构建后要求产物版本与该值一致。
-#   6. 不再执行“已发布值 + 1”。内容变化但版本号未变时仍发布（客户端需手动安装）；
-#      内容与版本都未变时跳过发布。
-#   7. 上游升版本后本地补丁要跟着 +1（关卡②会直接失败并提示改哪一处），保证发给客户端的
-#      版本号严格递增，Mihon 才会识别为自动更新。
-#   8. 一次性版本回退只允许手动 workflow_dispatch 勾选 allow_version_reset。
-#   9. 发布前要求签名 secret 存在：debug 签名与已安装 release 签名不一致时，Mihon 会拒绝更新。
-#  10. 内容判据 fail-open；版本一致性和签名检查 fail-closed。
-#  11. 发布记录里的官方基线 SHA 由 Deploy 前的一步从 origin/main 读取（origin/main 即官方镜像，
-#      sync-upstream 会先推它），不再依赖调用方传入；读不到只警告、不阻断发布。
+#   3. 不走全量矩阵；只建单模块。Java 25 / setup-gradle 与上游 CI 对齐。
+#   4. 不提供 workflow_call：构建只由 push 等事件触发，避免同一次同步出现两条构建互相取消。
+#   5. 版本号**不再人工维护**：
+#      a) source 分支（personal）的 versionCode 始终与上游一致，不在源码里保留版本号 diff，
+#         否则上游每次升版本都会在 sync 的 rebase 里制造冲突；
+#      b) 构建前关卡②（verify-upstream-version.py module）读取上游版本、本地补丁状态与
+#         线上已发布版本，自动算出发布版本号并在 CI 工作区原地改写（不提交回源码分支）：
+#             publish = max(提交值, 上游 + 本地补丁偏移, 线上已发布模块号 + 1)
+#         这样上游升版本/改构建 DSL 都无需人工改版本号，版本号也严格单调（Mihon 能自动更新）；
+#      c) 构建后关卡③（artifact）校验产物版本与该值一致，并做版本回退保护（fail-closed）。
+#   6. 是否发布由**内容判据**决定（check-content-changed.py 对 JAR 做版本无关哈希）：
+#      内容没变就跳过，不消耗版本号；内容变了就一定发布（5b 已保证版本号 > 线上）。
+#      手动 workflow_dispatch 可勾 force_publish 强制发布一次（仓库恢复用）。
+#   7. 关卡②/③ 读取线上索引时优先用 git fetch origin repo 的本地副本，避免
+#      raw.githubusercontent.com 的 CDN 缓存导致版本/内容判据误判；git fetch 均带退避重试。
+#   8. 并发按 job 拆分：build 可取消（连续推送时取消过时构建），publish 永不中途取消
+#      （避免 repo 分支被腰斩）；权限最小化：build 只读，publish 才写。
+#   9. 发布记录里的官方基线 SHA 由 build job 解析后通过 outputs 传给 publish，避免二次
+#      fetch 期间的竞态；发布提交仍保留 upstream=<sha> 溯源。
+#  10. 防御性检查：仅允许在 personal 分支构建；发布前校验 repo-out 产物存在且索引可解析；
+#      推送失败重试；强推前绝不覆盖空目录。
 #
 # 注意：GitHub Actions 会设置 CI=true，届时 preBuild 依赖的是 spotlessCheck（严格校验）
 # 而非本地的 spotlessApply，因此代码风格不合规会直接导致构建失败。
@@ -50,8 +48,12 @@ on:
       - 'core/**'
       - 'compiler/**'
       - 'common/**'
-      - 'lib/randomua/**'
+      - 'stub/**'
+      - 'lint-rules/**'
+      - 'lib/**'
+      - 'lib-multisrc/**'
       - 'gradle/**'
+      - 'gradlew'
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
       - 'gradle.properties'
@@ -61,60 +63,120 @@ on:
         description: '只构建并上传产物，不发布到 repo 分支（调试用）'
         type: boolean
         default: false
+      force_publish:
+        description: '跳过内容判据强制发布一次（用于仓库恢复/手动重发）'
+        type: boolean
+        default: false
       allow_version_reset:
-        description: '一次性允许发布低于线上 versionCode 的上游精确版本'
+        description: '一次性允许发布低于线上 versionCode 的版本（需配合提交里的 versionCode）'
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   HAS_SIGNING_KEY: ${{ secrets.SIGNING_KEY != '' }}
-
-concurrency:
-  group: build-jinmantiantang
-  cancel-in-progress: true
 
 jobs:
   build:
     name: Build :src:zh:jinmantiantang
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    concurrency:
+      group: build-jinmantiantang-build
+      cancel-in-progress: true
     outputs:
       # 证书 SHA-256 指纹，供发布流水线写入扩展仓库索引的 signingKey 字段
       signing_fingerprint: ${{ steps.fingerprint.outputs.fingerprint }}
       expected_version_code: ${{ steps.upstream_version.outputs.expected_version_code }}
       expected_version_name: ${{ steps.upstream_version.outputs.expected_version_name }}
       expected_lib_version: ${{ steps.upstream_version.outputs.expected_lib_version }}
+      upstream_sha: ${{ steps.upstream_version.outputs.upstream_sha }}
     steps:
+      # 不写 ref：默认检出触发事件的提交，保证 build 与 publish 构建/发布同一份代码。
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: personal
           persist-credentials: false
+
+      # main 是官方镜像，只用来比对；在它上面构建会把纯上游代码发到 repo。
+      - name: Guard branch
+        if: github.ref != 'refs/heads/personal'
+        run: |
+          echo "::error title=仅允许在 personal 分支构建::当前 ref=${{ github.ref }}；main 是官方镜像，不发布个人构建。"
+          exit 1
 
       # 关卡①：上游的「填账号密码 → 保持登录」链路是否还完整。个人登录实现已于 2026-10-29
       # 下线（上游 #20502 改为 App API 后 cookie 登录失效），这里守的是上游契约不被悄悄改掉。
       - name: Verify account login intact
         run: python3 .github/scripts/verify-login.py
 
-      # 关卡②：libVersion 跟随官方 main；versionCode = 上游 + 本地补丁号（无补丁 0、有补丁 1）。
       - name: Fetch official main version source
-        run: git fetch origin main --no-tags --depth=1
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if git fetch origin main --depth=1 --no-tags; then
+              exit 0
+            fi
+            echo "::warning title=git fetch origin main 失败::第 ${attempt}/3 次，5 秒后重试。"
+            sleep 5
+          done
+          echo "::error title=无法获取官方 main::连续 3 次 git fetch origin main 失败。"
+          exit 1
 
-      - name: Verify module version against upstream
+      # 取线上已发布索引（版本下限）。repo 分支由发布 job 强推；取不到只警告，
+      # 关卡② 会降级为「忽略线上下限」，发布 job 的 fail-closed 校验仍然生效。
+      - name: Fetch published index
+        id: published
+        run: |
+          set -euo pipefail
+          INDEX_FILE="$RUNNER_TEMP/index.min.json"
+          FETCHED=false
+          for attempt in 1 2 3; do
+            if git fetch origin repo --depth=1 --no-tags; then
+              FETCHED=true
+              break
+            fi
+            echo "::warning title=git fetch origin repo 失败::第 ${attempt}/3 次，5 秒后重试。"
+            sleep 5
+          done
+          if [ "$FETCHED" = true ] && git show origin/repo:index.min.json > "$INDEX_FILE" 2>/dev/null && [ -s "$INDEX_FILE" ]; then
+            echo "path=$INDEX_FILE" >> "$GITHUB_OUTPUT"
+            echo "已取到线上索引（origin/repo）：$INDEX_FILE"
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "::warning title=无法读取已发布索引::git fetch/show origin/repo 失败，本次按首次发布处理；发布阶段会 fail-closed 校验。"
+          fi
+
+      # 关卡②：解析上游 extensionLib / versionCode，判断本地补丁与线上版本，
+      # 自动算出发布版本号并在 CI 工作区原地改写模块的 versionCode（不提交）。
+      - name: Verify and normalize module version
         id: upstream_version
-        run: python3 .github/scripts/verify-upstream-version.py module --ref origin/main
+        env:
+          PUBLISHED_INDEX: ${{ steps.published.outputs.path }}
+          ALLOW_VERSION_RESET: ${{ inputs.allow_version_reset }}
+        run: |
+          set -euo pipefail
+          ARGS=(module --ref origin/main)
+          if [ -n "$PUBLISHED_INDEX" ]; then
+            ARGS+=(--index-file "$PUBLISHED_INDEX")
+          else
+            ARGS+=(--skip-index)
+          fi
+          if [ "$ALLOW_VERSION_RESET" = "true" ]; then
+            ARGS+=(--allow-version-reset)
+          fi
+          python3 .github/scripts/verify-upstream-version.py "${ARGS[@]}"
 
       - name: Set up Java
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          java-version: 17
+          java-version: 25
           distribution: temurin
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       # 仅在配置了签名 secret 时才创建 keystore；否则回落 debug 签名。
       # 切勿在无 secret 时无条件创建文件——空的 keystore 会让构建在签名阶段失败。
@@ -122,36 +184,80 @@ jobs:
         if: env.HAS_SIGNING_KEY == 'true'
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-        run: echo "$SIGNING_KEY" | base64 -d > signingkey.jks
+        run: |
+          set -euo pipefail
+          printf '%s' "$SIGNING_KEY" | tr -d '[:space:]' | base64 -d > signingkey.jks
+          if [ ! -s signingkey.jks ]; then
+            echo "::error title=签名 keystore 解码失败::SIGNING_KEY 解码后为空，请检查 secret 内容（应为 base64）。"
+            exit 1
+          fi
 
+      # 加固：① secret 不完整时提前失败（避免 build 静默回落 debug 签名）；
+      # ② keytool 失败时不能静默算出空串哈希（e3b0c442…），否则发布门禁会被绕过。
       - name: Compute signing fingerprint
         if: env.HAS_SIGNING_KEY == 'true'
         id: fingerprint
         env:
           ALIAS: ${{ secrets.ALIAS }}
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          FP=$(keytool -exportcert -keystore signingkey.jks -alias "$ALIAS" \
-               -storepass "$KEY_STORE_PASSWORD" 2>/dev/null \
-               | sha256sum | cut -d' ' -f1)
+          set -euo pipefail
+          for name in ALIAS KEY_STORE_PASSWORD KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error title=签名 secret 不完整::缺少 $name；签名不完整会静默回落 debug 签名，因此拒绝继续。"
+              exit 1
+            fi
+          done
+          CERT="$RUNNER_TEMP/signing.der"
+          keytool -exportcert -keystore signingkey.jks -alias "$ALIAS" \
+            -storepass "$KEY_STORE_PASSWORD" > "$CERT"
+          if [ ! -s "$CERT" ]; then
+            echo "::error title=签名证书导出失败::keytool 没有导出证书，请检查 ALIAS / KEY_STORE_PASSWORD 与 keystore 是否匹配。"
+            exit 1
+          fi
+          FP=$(sha256sum "$CERT" | cut -d' ' -f1)
+          if ! printf '%s' "$FP" | grep -qE '^[0-9a-f]{64}$'; then
+            echo "::error title=签名指纹异常::得到非法指纹：$FP"
+            exit 1
+          fi
           echo "fingerprint=$FP" >> "$GITHUB_OUTPUT"
+          echo "签名指纹：$FP"
 
+      # 瞬态网络/Daemon 故障重试一次；编译或格式错误直接失败，不浪费时间。
       - name: Build
+        id: gradle_build
         env:
           ALIAS: ${{ secrets.ALIAS }}
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -o pipefail
-          ./gradlew :src:zh:jinmantiantang:assembleRelease 2>&1 | tee "$RUNNER_TEMP/build.log"
+          run_build() {
+            ./gradlew :src:zh:jinmantiantang:assembleRelease 2>&1 | tee "$RUNNER_TEMP/build.log"
+          }
+          if run_build; then
+            exit 0
+          fi
+          TRANSIENT='Could not resolve|Could not GET|Read timed out|Connection reset|Connect timed out|UnknownHostException|daemon disappeared|429|502 Bad Gateway|503 Service|504 Gateway'
+          FATAL='(^e: |^error: |Compilation error|Unresolved reference|spotless)'
+          if grep -qE "$TRANSIENT" "$RUNNER_TEMP/build.log" && ! grep -qE "$FATAL" "$RUNNER_TEMP/build.log"; then
+            echo "::warning title=构建遇到瞬态故障，15 秒后重试一次::日志见 job summary。"
+            sleep 15
+            run_build
+          else
+            exit 1
+          fi
 
-      # 构建失败时把错误摘要同时写进 job summary 与检查注解。
-      # 注解可通过公开 API（/check-runs/{id}/annotations）读取，因此无需仓库管理权限
-      # 也能定位失败原因。
+      # 仅 Gradle 构建失败时上报（关卡失败时没有 build.log，不要误报覆盖真实根因）。
       - name: Report build failure
-        if: failure()
+        if: failure() && steps.gradle_build.outcome == 'failure'
         run: |
-          EXCERPT=$(grep -nE "FAILURE:|^e: |error:|What went wrong|Execution failed|> Task .* FAILED|Caused by|^\* Where:" "$RUNNER_TEMP/build.log" | tail -20 | tr '\n' '%0A' | head -c 60000)
+          if [ ! -s "$RUNNER_TEMP/build.log" ]; then
+            echo "::warning title=没有找到构建日志::无法输出 Gradle 失败摘要。"
+            exit 0
+          fi
+          EXCERPT=$(grep -nE "FAILURE:|^e: |error:|What went wrong|Execution failed|> Task .* FAILED|Caused by|^\* Where:" "$RUNNER_TEMP/build.log" | tail -20 | tr '\n' '|' | cut -c1-60000 || true)
           echo "::error title=Gradle assembleRelease failed::$EXCERPT"
           {
             echo "## ❌ assembleRelease 失败"
@@ -179,10 +285,17 @@ jobs:
     if: inputs.skip_publish != true
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # 发布永不被取消：repo 分支强推必须串行完成，避免半推送状态。
+    concurrency:
+      group: build-jinmantiantang-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
     env:
       SIGNING_KEY_FP: ${{ needs.build.outputs.signing_fingerprint }}
     steps:
-      # 签名缺失时拒绝发布（取舍见文件头第 9 点）：repo 分支保持上一个可用版本，
+      # 签名缺失时拒绝发布（取舍见文件头第 2 点）：repo 分支保持上一个可用版本，
       # 比发一个签名不匹配、用户装不上的包要好。
       - name: Require signing key
         run: |
@@ -192,6 +305,7 @@ jobs:
           fi
           echo "签名指纹：$SIGNING_KEY_FP"
 
+      # 同样不写 ref：与 build job 检出同一个触发提交。
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -203,36 +317,54 @@ jobs:
           name: jinmantiantang
           path: artifacts
 
-      # 发布记录里的官方基线 SHA：origin/main 就是官方镜像（sync-upstream 先推它，
-      # 手工同步时同样先推 main）。取不到只警告——溯源信息缺失不该阻断发布。
-      - name: Resolve upstream base
-        id: upstream
+      # 线上索引取 git 副本，避免 raw.githubusercontent.com 的 CDN 缓存导致版本/内容判据误判。
+      - name: Fetch published index
+        id: published
         run: |
-          git fetch origin main --depth=1 --no-tags || true
-          SHA=$(git rev-parse origin/main 2>/dev/null || echo "")
-          if [ -z "$SHA" ]; then
-            echo "::warning title=无法确定官方基线 commit::origin/main 不可用，本次发布记录的 upstream= 字段将为空。"
+          set -euo pipefail
+          INDEX_FILE="$RUNNER_TEMP/index.min.json"
+          FETCHED=false
+          for attempt in 1 2 3; do
+            if git fetch origin repo --depth=1 --no-tags; then
+              FETCHED=true
+              break
+            fi
+            echo "::warning title=git fetch origin repo 失败::第 ${attempt}/3 次，5 秒后重试。"
+            sleep 5
+          done
+          if [ "$FETCHED" = true ] && git show origin/repo:index.min.json > "$INDEX_FILE" 2>/dev/null && [ -s "$INDEX_FILE" ]; then
+            echo "path=$INDEX_FILE" >> "$GITHUB_OUTPUT"
+            echo "已取到线上索引（origin/repo）：$INDEX_FILE"
           else
-            echo "官方基线（origin/main）：$SHA"
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "::warning title=无法读取已发布索引::git fetch/show origin/repo 失败；内容判据按内容已变处理，版本门禁会 fail-closed。"
           fi
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
       # 关卡③：内容判据。Mihon 只比较 versionCode（不比较内容），"内容没变却发布"会让用户
-      # 收到一次什么都没改的更新提示，并白耗一个版本号。这里对 JAR 做版本无关的规范化哈希，
-      # 与线上已发布的那份比对；一致就跳过发布会。该脚本 fail-open，任何异常都按"内容已变"
-      # 处理，绝不会卡住发布。
+      # 收到一次什么都没改的更新提示。该脚本 fail-open：任何异常都按"内容已变"处理。
       - name: Check content changed
         id: content
-        run: python3 .github/scripts/check-content-changed.py --artifact artifacts
+        env:
+          PUBLISHED_INDEX: ${{ steps.published.outputs.path }}
+        run: |
+          set -euo pipefail
+          ARGS=(--artifact artifacts)
+          if [ -n "$PUBLISHED_INDEX" ]; then
+            ARGS+=(--index-file "$PUBLISHED_INDEX")
+          fi
+          python3 .github/scripts/check-content-changed.py "${ARGS[@]}"
 
-      # 关卡③：产物版本必须等于构建前关卡②给出的、带本地补丁号的版本。
+      # 关卡③：产物版本必须等于关卡② 归一化出的发布版本；并做线上版本回退保护。
       - name: Verify artifact version
         id: version
         env:
           EXPECTED_VERSION_CODE: ${{ needs.build.outputs.expected_version_code }}
           EXPECTED_VERSION_NAME: ${{ needs.build.outputs.expected_version_name }}
           EXPECTED_LIB_VERSION: ${{ needs.build.outputs.expected_lib_version }}
+          PUBLISHED_INDEX: ${{ steps.published.outputs.path }}
+          ALLOW_VERSION_RESET: ${{ inputs.allow_version_reset }}
         run: |
+          set -euo pipefail
           ARGS=(
             artifact
             --artifact artifacts
@@ -240,40 +372,66 @@ jobs:
             --expected-version-name "$EXPECTED_VERSION_NAME"
             --expected-lib-version "$EXPECTED_LIB_VERSION"
           )
-          if [ "${{ inputs.allow_version_reset }}" = "true" ]; then
+          if [ -n "$PUBLISHED_INDEX" ]; then
+            ARGS+=(--index-file "$PUBLISHED_INDEX")
+          fi
+          if [ "$ALLOW_VERSION_RESET" = "true" ]; then
             ARGS+=(--allow-version-reset)
           fi
           python3 .github/scripts/verify-upstream-version.py "${ARGS[@]}"
 
-      # 发布条件只看两件事：内容是否变化、上游版本号是否变化。
-      # 同版本的个人改动允许发布到 repo，但只能手动安装；版本升级则可由 Mihon 自动更新。
+      # 发布条件：内容有变化（或手动 force_publish）。不再用 version_changed 作为条件——
+      # 版本号在构建前已按「线上 + 1」归一化，内容未变时它会领先线上，那不代表需要发布。
+      # 另外强制版本单调：内容变化要发布时，构建版本必须严格大于线上版本。
       - name: Decide publish
         id: publish
+        env:
+          CONTENT_CHANGED: ${{ steps.content.outputs.changed }}
+          FORCE_PUBLISH: ${{ inputs.force_publish }}
+          VERSION_CHANGED: ${{ steps.version.outputs.version_changed }}
+          VERSION_RESET: ${{ steps.version.outputs.version_reset }}
+          BUILT_CODE: ${{ steps.version.outputs.built_version_code }}
+          PUBLISHED_CODE: ${{ steps.version.outputs.published_version_code }}
+          ALLOW_VERSION_RESET: ${{ inputs.allow_version_reset }}
         run: |
-          if [ "${{ steps.content.outputs.changed }}" = "true" ] || [ "${{ steps.version.outputs.version_changed }}" = "true" ]; then
-            echo "should_publish=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          SHOULD_PUBLISH=false
+          if [ "$CONTENT_CHANGED" = "true" ] || [ "$FORCE_PUBLISH" = "true" ]; then
+            SHOULD_PUBLISH=true
           fi
 
-          if [ "${{ steps.version.outputs.version_reset }}" = "true" ]; then
-            echo "::warning title=已授权一次性版本回退::repo 分支将切换到上游精确版本，客户端需卸载后手动安装。"
+          if [ "$SHOULD_PUBLISH" = true ] && [ "$ALLOW_VERSION_RESET" != "true" ] \
+            && [ -n "$PUBLISHED_CODE" ] && [ -n "$BUILT_CODE" ] \
+            && [ "$BUILT_CODE" -le "$PUBLISHED_CODE" ]; then
+            echo "::error title=发布版本号未递增::构建产物 versionCode=$BUILT_CODE 不大于线上 $PUBLISHED_CODE；为避免客户端收不到更新，本次拒绝发布。"
+            exit 1
           fi
-          if [ "${{ steps.content.outputs.changed }}" = "true" ] && [ "${{ steps.version.outputs.version_changed }}" != "true" ]; then
+
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "本次是否发布：$SHOULD_PUBLISH（内容变化=$CONTENT_CHANGED，强制=$FORCE_PUBLISH）"
+
+          if [ "$VERSION_RESET" = "true" ]; then
+            echo "::warning title=已授权一次性版本回退::repo 分支将切换到更低版本，客户端需卸载后手动安装。"
+          fi
+          if [ "$CONTENT_CHANGED" = "true" ] && [ "$VERSION_CHANGED" != "true" ] && [ "$ALLOW_VERSION_RESET" != "true" ]; then
             echo "::warning title=同版本内容更新::版本号未变化，Mihon 不会自动提示更新，需要手动安装。"
           fi
 
       - name: Notice skipped publish
         if: steps.publish.outputs.should_publish != 'true'
         run: |
-          echo "::notice title=内容与版本均未变，跳过发布::线上仍为 v${{ steps.content.outputs.version_name }}（versionCode ${{ steps.content.outputs.version_code }}）。"
+          echo "::notice title=内容未变，跳过发布::本次构建版本 v${{ steps.version.outputs.built_version_name }}（${{ steps.version.outputs.built_version_code }}）；线上仍为 ${{ steps.version.outputs.published_version_code }}。"
 
       # 版本必须与 index_pb2.py 的 gencode 完全一致：该文件由 protoc 生成，导入时会做
       # ValidateProtobufRuntimeVersion 校验。用 `pip install -U protobuf` 拉到更新版本会
       # 在某个随机夜晚直接失败。升级时请同步重新生成 gencode 并同时改这里。
+      # 用 venv 安装，避免 Ubuntu 24.04 的 PEP 668 externally-managed 拦截。
       - name: Install protobuf runtime
         if: steps.publish.outputs.should_publish == 'true'
-        run: pip install 'protobuf==7.35.1'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --retries 5 --disable-pip-version-check 'protobuf==7.35.1'
 
       - name: Generate index
         id: genindex
@@ -281,7 +439,7 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
-          python3 .github/scripts/publish-single.py \
+          "$RUNNER_TEMP/venv/bin/python" .github/scripts/publish-single.py \
             'src/zh/jinmantiantang' \
             'artifacts' 2>&1 | tee "$RUNNER_TEMP/publish.log"
 
@@ -289,7 +447,11 @@ jobs:
       - name: Report publish failure
         if: steps.genindex.outcome == 'failure'
         run: |
-          EXCERPT=$(tail -40 "$RUNNER_TEMP/publish.log" | tr '\n' '%0A' | head -c 60000)
+          if [ ! -s "$RUNNER_TEMP/publish.log" ]; then
+            echo "::warning title=没有找到发布日志::无法输出索引生成失败摘要。"
+            exit 0
+          fi
+          EXCERPT=$(tail -40 "$RUNNER_TEMP/publish.log" | tr '\n' '|' | cut -c1-60000 || true)
           echo "::error title=Generate index failed::$EXCERPT"
           {
             echo "## ❌ 生成索引失败"
@@ -305,8 +467,25 @@ jobs:
         env:
           VERSION_NAME: ${{ steps.version.outputs.built_version_name }}
           VERSION_CODE: ${{ steps.version.outputs.built_version_code }}
-          UPSTREAM_BASE: ${{ steps.upstream.outputs.sha }}
+          UPSTREAM_BASE: ${{ needs.build.outputs.upstream_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+
+          # 防御：绝不强推一个空的/损坏的 repo-out（否则会把 repo 分支清空）。
+          if [ ! -s repo-out/index.min.json ]; then
+            echo "::error title=发布产物缺失::repo-out/index.min.json 不存在或为空，拒绝推送。"
+            exit 1
+          fi
+          if ! python3 -c 'import json,sys; d=json.load(open("repo-out/index.min.json",encoding="utf-8")); sys.exit(0 if d.get("extensionList",{}).get("extensions") else 1)'; then
+            echo "::error title=发布索引无效::repo-out/index.min.json 无法解析或不含扩展条目，拒绝推送。"
+            exit 1
+          fi
+          if ! ls repo-out/apk/*.apk >/dev/null 2>&1; then
+            echo "::error title=发布产物缺失::repo-out/apk 下没有 APK，拒绝推送。"
+            exit 1
+          fi
+
           SOURCE_SHA=$(git rev-parse --short HEAD)
           UPSTREAM_LABEL=""
           if [ -n "${UPSTREAM_BASE:-}" ]; then
@@ -316,11 +495,27 @@ jobs:
           git init -q -b repo
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git remote add origin "https://github.com/${{ github.repository }}.git"
           git add -A
           # 提交信息带上版本号与来源提交，便于回溯"某个版本对应哪次提交"
           git commit -q -m "Publish v${VERSION_NAME} (versionCode ${VERSION_CODE}) from ${SOURCE_SHA}${UPSTREAM_LABEL}"
-          git push -q -f origin repo
+
+          # 用 extraheader 注入凭据，避免 token 进入 .git/config：推送失败重试 3 次。
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          PUSHED=false
+          for attempt in 1 2 3; do
+            if git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" push -q -f origin repo; then
+              PUSHED=true
+              break
+            fi
+            echo "::warning title=推送 repo 分支失败::第 ${attempt}/3 次，5 秒后重试。"
+            sleep 5
+          done
+          if [ "$PUSHED" != true ]; then
+            echo "::error title=推送 repo 分支失败::连续 3 次 git push 失败。"
+            exit 1
+          fi
+
           echo "✅ 已发布到 repo 分支：v${VERSION_NAME}（versionCode ${VERSION_CODE}）"
           echo "仓库地址（添加到 Mihon 的扩展仓库）："
           echo "https://raw.githubusercontent.com/${{ github.repository }}/repo/index.min.json"
